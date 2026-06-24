@@ -7,9 +7,10 @@
 # (*encoder + predictor*) para reproduzir a representação do professor; Fase 3 avalia
 # acurácia e custo (parâmetros, GFLOPs).
 #
-# **Datasets:** CIFAR-10 (fixo) e STL-10 — escolhido por ter classes tipo ImageNet,
-# resolução maior (96×96) e **apenas 5 000 imagens rotuladas de treino**: um cenário em
-# que destilar o prior do professor deveria valer mais do que treinar do zero.
+# **Datasets:** CIFAR-10 (fácil), STL-10 (classes tipo ImageNet, 96×96, **apenas 5 000
+# rótulos** + 100k sem rótulo — cenário em que destilar o prior do professor deveria valer
+# mais do que treinar do zero) e **FGVC-Aircraft** (100 classes fine-grained — dataset
+# **difícil**, onde as features da ImageNet ajudam menos e a Q1 fica mais discriminante).
 #
 # **Mapa experimentos ↔ perguntas do comando:**
 #
@@ -86,11 +87,11 @@ NUM_WORKERS   = 0 if os.name == "nt" else 4
 TEACHER_EPOCHS    = 12      # fase 1 (linear sobre cache) — custa segundos
 TEACHER_DROPOUT   = 0.1
 STUDENT_DROPOUT   = 0.2
-EPOCHS_BY_DATASET = {"cifar10": 15, "stl10": 40}
+EPOCHS_BY_DATASET = {"cifar10": 15, "stl10": 40, "aircraft": 60}  # aircraft é difícil (100 classes)
 LR_TEACHER, LR_STUDENT, WD = 1e-3, 1e-3, 1e-4
 
 TEACHERS      = ["resnet50", "vgg16", "convnext_tiny"]
-DATASETS_USED = ["cifar10", "stl10"]
+DATASETS_USED = ["cifar10", "stl10", "aircraft"]
 
 CACHE_DIR   = "./cache"            # caches de features + classificadores da fase 1
 BEST_DIR    = "./best_students"    # melhor aluno salvo por (professor, dataset)
@@ -101,30 +102,53 @@ os.makedirs(BEST_DIR, exist_ok=True)
 # %% [markdown]
 # ## 2. Dados
 #
-# Ambos os datasets são redimensionados para 224×224 com normalização ImageNet — o aluno
-# recebe **exatamente a mesma entrada** do professor, para que as representações sejam
-# comparáveis. A única ampliação de dados é o espelhamento horizontal, para isolar o
+# Três datasets, todos redimensionados para 224×224 (quadrado) com normalização ImageNet —
+# o aluno recebe **exatamente a mesma entrada** do professor, para que as representações
+# sejam comparáveis. A única ampliação de dados é o espelhamento horizontal, para isolar o
 # efeito do esquema de destilação.
+#
+# - **CIFAR-10** (10 classes, 32×32 → 224): referência fácil, muitos dados.
+# - **STL-10** (10 classes, 96×96): classes tipo ImageNet, só 5 000 rótulos + 100k sem
+#   rótulo (usadas no E6).
+# - **FGVC-Aircraft** (100 classes, *variant*): dataset **difícil** e fine-grained —
+#   variantes de aeronaves muito parecidas (ex.: 737-700 vs 737-800), ~6,7k imagens de
+#   treino. As features genéricas da ImageNet ajudam menos aqui, então a Q1 (qual professor
+#   transfere melhor) fica bem mais discriminante. Removemos a faixa de copyright de 20px do
+#   rodapé antes do resize.
 #
 # Para cada dataset guardamos três vistas: `train_aug` (transformação com flip aleatório,
 # usada no caminho sem cache), `train_eval` (determinística, usada para construir o cache
 # de alvos — o flip é aplicado depois, de forma pareada com o alvo) e `test`.
 #
-# *Atenção:* o download do STL-10 tem ~2,6 GB (uma vez só).
+# *Atenção:* o download do STL-10 (~2,6 GB) e do FGVC-Aircraft (~2,8 GB) ocorre uma vez só.
 
 # %%
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD  = (0.229, 0.224, 0.225)
 
-def build_transforms(img_size=IMG_SIZE):
-    train_tf = transforms.Compose([
-        transforms.Resize(img_size),
+class CropBottom:
+    """Remove os últimos `px` pixels da imagem (faixa de copyright do FGVC-Aircraft).
+    Classe de nível de módulo (picklável) para funcionar com num_workers>0."""
+    def __init__(self, px=0):
+        self.px = px
+    def __call__(self, im):
+        if self.px <= 0:
+            return im
+        w, h = im.size
+        return im.crop((0, 0, w, h - self.px))
+
+def build_transforms(img_size=IMG_SIZE, crop_bottom=0):
+    # Resize para quadrado (img_size, img_size): para CIFAR/STL (já quadrados) é idêntico ao
+    # Resize(int); para imagens não-quadradas (ex.: FGVC-Aircraft) garante lotes colacionáveis.
+    pre = [CropBottom(crop_bottom)] if crop_bottom > 0 else []
+    train_tf = transforms.Compose(pre + [
+        transforms.Resize((img_size, img_size)),
         transforms.RandomHorizontalFlip(),
         transforms.ToTensor(),
         transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
     ])
-    eval_tf = transforms.Compose([
-        transforms.Resize(img_size),
+    eval_tf = transforms.Compose(pre + [
+        transforms.Resize((img_size, img_size)),
         transforms.ToTensor(),
         transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
     ])
@@ -147,6 +171,19 @@ def get_data(name):
         train_eval = datasets.STL10("./data", split="train", download=True, transform=eval_tf)
         test       = datasets.STL10("./data", split="test",  download=True, transform=eval_tf)
         n_classes  = 10
+    elif name == "aircraft":
+        # FGVC-Aircraft (fine-grained, dataset "difícil"): 100 variantes muito parecidas
+        # (ex.: 737-700 vs 737-800), ~6,7k imagens de treino. annotation_level="variant" => 100
+        # classes; usamos trainval (train+val) p/ treino. Transforms próprias: remove a faixa de
+        # copyright de 20px do rodapé + resize quadrado.
+        a_train_tf, a_eval_tf = build_transforms(crop_bottom=20)
+        train_aug  = datasets.FGVCAircraft("./data", split="trainval", annotation_level="variant",
+                                           download=True, transform=a_train_tf)
+        train_eval = datasets.FGVCAircraft("./data", split="trainval", annotation_level="variant",
+                                           download=True, transform=a_eval_tf)
+        test       = datasets.FGVCAircraft("./data", split="test", annotation_level="variant",
+                                           download=True, transform=a_eval_tf)
+        n_classes  = 100
     else:
         raise ValueError(name)
     entry = dict(train_aug=train_aug, train_eval=train_eval, test=test, n_classes=n_classes,
